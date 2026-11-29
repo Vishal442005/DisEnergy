@@ -147,3 +147,67 @@ def test_theorem5_iso_mean_texture_separability() -> None:
     fg_mean = float(fused[disk].mean())
     bg_mean = float(fused[~disk].mean())
     assert fg_mean > bg_mean + 0.25
+
+
+def test_theorem2_bures_vs_diag_snr_crossover() -> None:
+    """Theorem 2 extension: Bures captures cross-channel anisotropy while diag has lower noise floor."""
+    rng = np.random.default_rng(19)
+    h, w, c = 64, 64, 4
+    # Equal per-channel mean & variance across quadrants, differing ONLY in off-diagonal correlation
+    z1 = rng.normal(0.0, 0.15, size=(h, w)).astype(np.float32)
+    z2 = rng.normal(0.0, 0.15, size=(h, w)).astype(np.float32)
+    img = np.zeros((h, w, c), dtype=np.float32)
+    # Left half: positively correlated (z1, z1, z2, z2); Right half: negatively correlated (z1, -z1, z2, -z2)
+    img[:, : w // 2, 0] = z1[:, : w // 2]
+    img[:, : w // 2, 1] = z1[:, : w // 2]
+    img[:, : w // 2, 2] = z2[:, : w // 2]
+    img[:, : w // 2, 3] = z2[:, : w // 2]
+    img[:, w // 2 :, 0] = z1[:, w // 2 :]
+    img[:, w // 2 :, 1] = -z1[:, w // 2 :]
+    img[:, w // 2 :, 2] = z2[:, w // 2 :]
+    img[:, w // 2 :, 3] = -z2[:, w // 2 :]
+    img = (img + 0.5).clip(0.0, 1.0)
+
+    op_diag = DisEnergyOperator(DisEnergyConfig(block_sizes=(8,), w2_mode="diagonal", radius=1))
+    op_bures = DisEnergyOperator(DisEnergyConfig(block_sizes=(8,), w2_mode="bures", radius=1))
+
+    # Measure seam contrast vs interior response at clean (high SNR) on upsampled manifold
+    seam_cols = slice(w // 2 - 4, w // 2 + 4)
+    interior_cols = slice(0, 16)
+    f_diag = op_diag(img).scale_manifolds[8].squeeze().numpy()
+    f_bures = op_bures(img).scale_manifolds[8].squeeze().numpy()
+    ratio_bures = float(f_bures[:, seam_cols].mean() / max(f_bures[:, interior_cols].mean(), 1e-6))
+    ratio_diag = float(f_diag[:, seam_cols].mean() / max(f_diag[:, interior_cols].mean(), 1e-6))
+    assert ratio_bures > ratio_diag
+
+    # Under pure heavy noise on constant background, diagonal W2 has <= fluctuation than Bures
+    const_img = np.full((64, 64, 4), 0.5, dtype=np.float32)
+    stds_diag, stds_bures = [], []
+    for _ in range(6):
+        noisy = const_img + rng.normal(0.0, 0.25, size=const_img.shape).astype(np.float32)
+        stds_diag.append(op_diag(noisy).scale_fields[8].squeeze())
+        stds_bures.append(op_bures(noisy).scale_fields[8].squeeze())
+    fluct_diag = float(torch.stack(stds_diag).std(dim=0).mean().item())
+    fluct_bures = float(torch.stack(stds_bures).std(dim=0).mean().item())
+    assert fluct_diag <= fluct_bures * 1.05
+
+
+def test_theorem6_rank_deficient_bures_stability() -> None:
+    """Theorem 6: Rank-deficient patches (w_s=2, C=4; constant/rank-1) remain finite with bounded grads."""
+    # Construct input with constant half, rank-1 edge band, and w_s=2 with C=4 (max rank 3 < 4)
+    ramp = torch.linspace(0.1, 0.9, 32).view(1, 1, 1, 32)
+    x_init = torch.zeros((1, 4, 32, 32), dtype=torch.float32)
+    x_init[:, :, :16, :] = 0.5  # exact zero-rank constant blocks
+    x_init[:, :, 16:, :] = ramp  # rank-1 blocks across all 4 channels
+    x = x_init.clone().detach().requires_grad_(True)
+
+    op = DisEnergyOperator(DisEnergyConfig(block_sizes=(2, 4), w2_mode="bures", radius=1))
+    out = op(x)
+    assert torch.isfinite(out.fused_manifold).all()
+
+    d2 = op.compute_single_scale_2d(x, w_s=2)
+    assert torch.isfinite(d2).all()
+    d2.sum().backward()
+    assert x.grad is not None
+    assert torch.isfinite(x.grad).all()
+    assert float(x.grad.abs().max().item()) < 1e4

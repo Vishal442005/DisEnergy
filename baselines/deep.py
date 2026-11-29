@@ -156,6 +156,63 @@ class LightweightSegFormer(nn.Module):
         return F.interpolate(out, size=x.shape[2:], mode="bilinear", align_corners=False)
 
 
+class PretrainedUNetPlusPlus(nn.Module):
+    """UNet++ with optional ImageNet-pretrained ResNet-18 encoder (falls back cleanly if offline)."""
+
+    def __init__(self, in_channels: int = 3, num_classes: int = 1, pretrained: bool = True) -> None:
+        super().__init__()
+        self.stem_adapt = nn.Conv2d(in_channels, 3, kernel_size=1) if in_channels != 3 else nn.Identity()
+        encoder = None
+        if pretrained:
+            from urllib.error import URLError
+
+            try:
+                from torchvision.models import ResNet18_Weights, resnet18
+
+                encoder = resnet18(weights=ResNet18_Weights.DEFAULT)
+            except (OSError, RuntimeError, ValueError, URLError):
+                encoder = None
+        if encoder is None:
+            from torchvision.models import resnet18
+
+            encoder = resnet18(weights=None)
+
+        self.conv1 = nn.Sequential(encoder.conv1, encoder.bn1, encoder.relu)  # /2, 64
+        self.pool = encoder.maxpool  # /4
+        self.layer1 = encoder.layer1  # /4, 64
+        self.layer2 = encoder.layer2  # /8, 128
+        self.layer3 = encoder.layer3  # /16, 256
+
+        # Nested dense skip decoder nodes over (64, 64, 128, 256) features
+        self.x0_1 = ConvBlock(64 + 64, 48)
+        self.x1_1 = ConvBlock(64 + 128, 64)
+        self.x2_1 = ConvBlock(128 + 256, 96)
+        self.x0_2 = ConvBlock(64 + 48 + 64, 48)
+        self.x1_2 = ConvBlock(64 + 64 + 96, 64)
+        self.x0_3 = ConvBlock(64 + 48 * 2 + 64, 48)
+        self.head = nn.Sequential(ConvBlock(48, 32), nn.Conv2d(32, num_classes, kernel_size=1))
+
+    @staticmethod
+    def _up(t: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
+        return F.interpolate(t, size=ref.shape[2:], mode="bilinear", align_corners=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_in = self.stem_adapt(x)
+        x0_0 = self.conv1(x_in)
+        x1_0 = self.layer1(self.pool(x0_0))
+        x0_1 = self.x0_1(torch.cat([x0_0, self._up(x1_0, x0_0)], dim=1))
+
+        x2_0 = self.layer2(x1_0)
+        x1_1 = self.x1_1(torch.cat([x1_0, self._up(x2_0, x1_0)], dim=1))
+        x0_2 = self.x0_2(torch.cat([x0_0, x0_1, self._up(x1_1, x0_0)], dim=1))
+
+        x3_0 = self.layer3(x2_0)
+        x2_1 = self.x2_1(torch.cat([x2_0, self._up(x3_0, x2_0)], dim=1))
+        x1_2 = self.x1_2(torch.cat([x1_0, x1_1, self._up(x2_1, x1_0)], dim=1))
+        x0_3 = self.x0_3(torch.cat([x0_0, x0_1, x0_2, self._up(x1_2, x0_0)], dim=1))
+        return F.interpolate(self.head(x0_3), size=x.shape[2:], mode="bilinear", align_corners=False)
+
+
 def build_dl_segmentation_model(name: str, in_channels: int = 3, num_classes: int = 1) -> nn.Module:
     """Factory for 4 GB VRAM-safe segmentation baselines."""
     key = name.lower()
@@ -165,6 +222,8 @@ def build_dl_segmentation_model(name: str, in_channels: int = 3, num_classes: in
         return AttentionUNet(in_channels=in_channels, num_classes=num_classes, base_ch=32)
     if key in ("unet++", "unetpp"):
         return UNetPlusPlus(in_channels=in_channels, num_classes=num_classes, base_ch=24)
+    if key in ("unet++_pretrained", "unetpp_pretrained"):
+        return PretrainedUNetPlusPlus(in_channels=in_channels, num_classes=num_classes, pretrained=True)
     if key in ("segformer", "segformer_b0"):
         return LightweightSegFormer(in_channels=in_channels, num_classes=num_classes)
     raise ValueError(f"Unknown DL baseline '{name}'.")
@@ -177,7 +236,26 @@ def dice_bce_loss(logits: torch.Tensor, targets: torch.Tensor, smooth: float = 1
     inter = (probs * targets).sum(dim=(1, 2, 3))
     denom = probs.sum(dim=(1, 2, 3)) + targets.sum(dim=(1, 2, 3))
     dice = 1.0 - ((2.0 * inter + smooth) / (denom + smooth)).mean()
-    return 0.5 * bce + 0.5 * dice
+    return 0.4 * bce + 0.6 * dice
+
+
+def _augment_batch(bx: torch.Tensor, by: torch.Tensor, rng: np.random.Generator) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply label-preserving geometric flips/rotations and mild intensity jitter."""
+    if rng.random() < 0.5:
+        bx = torch.flip(bx, dims=(-1,))
+        by = torch.flip(by, dims=(-1,))
+    if rng.random() < 0.5:
+        bx = torch.flip(bx, dims=(-2,))
+        by = torch.flip(by, dims=(-2,))
+    k = int(rng.integers(0, 4))
+    if k > 0:
+        bx = torch.rot90(bx, k=k, dims=(-2, -1))
+        by = torch.rot90(by, k=k, dims=(-2, -1))
+    if rng.random() < 0.5:
+        gain = float(rng.uniform(0.9, 1.1))
+        bias = float(rng.uniform(-0.05, 0.05))
+        bx = (bx * gain + bias).clamp(0.0, 1.0)
+    return bx, by
 
 
 def train_segmentation_baseline(
@@ -190,13 +268,16 @@ def train_segmentation_baseline(
     grad_accum: int = 2,
     device: str = "auto",
     seed: int = 42,
+    augment: bool = True,
+    min_epoch_samples: int = 16,
 ) -> nn.Module:
-    """Train a segmentation model with optional CUDA FP16 AMP and gradient accumulation."""
+    """Train a regularized, cosine-scheduled segmentation model with augmentation & best-loss checkpoint."""
     torch.manual_seed(seed)
     dev = torch.device("cuda" if (device == "auto" and torch.cuda.is_available()) else ("cpu" if device == "auto" else device))
     use_amp = dev.type == "cuda"
     model = model.to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.05)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     ds_x = torch.from_numpy(np.asarray(x_train, dtype=np.float32))
@@ -208,20 +289,41 @@ def train_segmentation_baseline(
 
     n = ds_x.shape[0]
     rng = np.random.default_rng(seed)
-    model.train()
+    best_loss = float("inf")
+    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
     for _ in range(epochs):
-        perm = rng.permutation(n)
+        model.train()
+        # Prevent gradient starvation on tiny 5%-10% splits by repeating indices to at least min_epoch_samples
+        repeats = max(1, int(np.ceil(min_epoch_samples / max(1, n))))
+        perm = np.concatenate([rng.permutation(n) for _ in range(repeats)])
         opt.zero_grad()
-        for step, start in enumerate(range(0, n, batch_size)):
+        epoch_loss = 0.0
+        n_steps = 0
+        for step, start in enumerate(range(0, len(perm), batch_size)):
             idx = perm[start : start + batch_size]
             bx = ds_x[idx].to(dev)
             by = ds_y[idx].to(dev)
+            if augment:
+                bx, by = _augment_batch(bx, by, rng)
             with torch.amp.autocast("cuda", enabled=use_amp):
-                loss = dice_bce_loss(model(bx), by) / float(grad_accum)
+                raw_loss = dice_bce_loss(model(bx), by)
+                loss = raw_loss / float(grad_accum)
+            epoch_loss += float(raw_loss.detach().item())
+            n_steps += 1
             scaler.scale(loss).backward()
-            if ((step + 1) % grad_accum == 0) or (start + batch_size >= n):
+            if ((step + 1) % grad_accum == 0) or (start + batch_size >= len(perm)):
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 scaler.step(opt)
                 scaler.update()
                 opt.zero_grad()
+        scheduler.step()
+        avg_loss = epoch_loss / max(1, n_steps)
+        if avg_loss < best_loss:
+            best_loss = avg_loss
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+    model.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
     model.eval()
     return model

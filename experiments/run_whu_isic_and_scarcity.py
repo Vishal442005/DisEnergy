@@ -71,11 +71,11 @@ def run_cpu_scarcity_128(
     split_json: Path,
     out_dir: Path,
     name: str,
-    fractions: tuple[float, ...] = (0.10, 0.25, 0.50, 1.00),
-    epochs: int = 12,
+    fractions: tuple[float, ...] = (0.05, 0.10, 0.25, 1.00),
+    epochs: int = 20,
+    seeds: tuple[int, ...] = (42, 43, 44, 45, 46),
 ) -> pd.DataFrame:
-    """Run CPU-feasible 128x128 Regime 2 scarcity curves (UNet, AttentionUNet, SegFormer, DisEnergyNet)."""
-    set_seed(42)
+    """Run CPU-feasible 128x128 5-seed Regime 2 scarcity curves with regularized baselines."""
     m = json.loads(split_json.read_text())
     id2r = {r["sample_id"]: r for r in m["records"]}
     fold0 = m["folds"][0]
@@ -96,55 +96,72 @@ def run_cpu_scarcity_128(
     y_te = y_te_f > 0.5
     x_te_t = torch.from_numpy(x_te.transpose(0, 3, 1, 2))
 
-    rng = np.random.default_rng(42)
+    from baselines.deep import AttentionUNet, UNetPlusPlus
+    from disenergy.hybrid import LightweightUNet
+
     rows = []
-    for frac in fractions:
-        k = max(2, int(np.ceil(frac * len(x_tr_all))))
-        idx = rng.choice(len(x_tr_all), size=k, replace=False)
+    for seed in seeds:
+        set_seed(seed)
+        rng = np.random.default_rng(seed)
+        for frac in fractions:
+            k = max(2, int(np.ceil(frac * len(x_tr_all))))
+            idx = rng.choice(len(x_tr_all), size=k, replace=False)
 
-        models = {
-            "UNet": build_dl_segmentation_model("unet", in_channels=3),
-            "Attention_UNet": build_dl_segmentation_model("attention_unet", in_channels=3),
-            "SegFormer_B0": build_dl_segmentation_model("segformer", in_channels=3),
-            "DisEnergyNet": DisEnergyNet(in_channels=3, base_ch=16),
-        }
-        # Shrink UNet / Attention_UNet base_ch to 16 for fair parameter-matched CPU comparison
-        from baselines.deep import AttentionUNet
-        from disenergy.hybrid import LightweightUNet
+            models = {
+                "UNet": LightweightUNet(in_channels=3, base_ch=16),
+                "Attention_UNet": AttentionUNet(in_channels=3, base_ch=16),
+                "UNet++": UNetPlusPlus(in_channels=3, base_ch=16),
+                "SegFormer_B0": build_dl_segmentation_model("segformer", in_channels=3),
+                "DisEnergyNet": DisEnergyNet(in_channels=3, base_ch=16),
+            }
 
-        models["UNet"] = LightweightUNet(in_channels=3, base_ch=16)
-        models["Attention_UNet"] = AttentionUNet(in_channels=3, base_ch=16)
-
-        for mname, mod in models.items():
-            trained = train_segmentation_baseline(
-                mod,
-                x_tr_all[idx],
-                y_tr_all[idx],
-                epochs=epochs,
-                batch_size=min(4, k),
-                device="cpu",
-                seed=42,
-            )
-            with torch.no_grad():
-                probs = torch.sigmoid(trained(x_te_t)).squeeze(1).numpy()
-            for j, sid in enumerate(te_ids):
-                rows.append({"sample_id": sid, "fraction": frac, "method": mname, **compute_segmentation_metrics(probs[j] >= 0.5, y_te[j])})
+            for mname, mod in models.items():
+                trained = train_segmentation_baseline(
+                    mod,
+                    x_tr_all[idx],
+                    y_tr_all[idx],
+                    epochs=epochs,
+                    batch_size=min(4, k),
+                    device="cpu",
+                    seed=seed,
+                    augment=True,
+                )
+                with torch.no_grad():
+                    probs = torch.sigmoid(trained(x_te_t)).squeeze(1).numpy()
+                for j, sid in enumerate(te_ids):
+                    rows.append(
+                        {
+                            "seed": seed,
+                            "sample_id": sid,
+                            "fraction": frac,
+                            "method": mname,
+                            **compute_segmentation_metrics(probs[j] >= 0.5, y_te[j]),
+                        }
+                    )
 
     df = pd.DataFrame(rows)
     out_dir.mkdir(parents=True, exist_ok=True)
     df.to_csv(out_dir / f"{name}_scarcity.csv", index=False)
 
+    seed_means = df.groupby(["fraction", "method", "seed"], as_index=False)[["dsc", "iou", "boundary_f1"]].mean()
+    seed_means.groupby(["fraction", "method"])[["dsc", "iou", "boundary_f1"]].agg(["mean", "std"]).to_csv(
+        out_dir / f"{name}_scarcity_seed_summary.csv"
+    )
+
     series = {}
-    for mname in ["DisEnergyNet", "UNet", "Attention_UNet", "SegFormer_B0"]:
-        sub = df[df["method"] == mname].groupby("fraction")["dsc"]
-        series[mname] = ([float(sub.mean().loc[f]) for f in fractions], [float(sub.std().loc[f]) for f in fractions])
+    for mname in ["DisEnergyNet", "UNet", "Attention_UNet", "UNet++", "SegFormer_B0"]:
+        sub = seed_means[seed_means["method"] == mname].groupby("fraction")["dsc"]
+        series[mname] = (
+            [float(sub.mean().loc[f]) for f in fractions],
+            [float(sub.std().fillna(0.0).loc[f]) for f in fractions],
+        )
 
     plot_curves(
         [f * 100.0 for f in fractions],
         series,
         xlabel="Labeled Training Data (%)",
         ylabel="Test DSC",
-        title=f"Label-Scarcity Synergy on {name.upper()} (128x128)",
+        title=f"Label-Scarcity Synergy on {name.upper()} (5-Seed, 128x128)",
         out_path=out_dir / f"fig5_{name}_scarcity.png",
     )
     return df

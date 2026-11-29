@@ -20,13 +20,13 @@ from disenergy.utils import resolve_device, set_seed
 def run_scarcity_suite(
     split_json: Path,
     out_dir: Path,
-    fractions: tuple[float, ...] = (0.10, 0.25, 0.50, 1.00),
-    epochs: int = 10,
+    fractions: tuple[float, ...] = (0.05, 0.10, 0.25, 1.00),
+    epochs: int = 25,
     device: str = "auto",
-    seed: int = 42,
+    seeds: tuple[int, ...] = (42, 43, 44, 45, 46),
+    include_pretrained_unetpp: bool = True,
 ) -> pd.DataFrame:
-    """Compare UNet, AttentionUNet, SegFormer, and DisEnergyNet across label fractions."""
-    set_seed(seed)
+    """Compare regularized/augmented DL baselines and DisEnergyNet across label fractions and seeds."""
     dev = resolve_device(device)
     manifest = json.loads(split_json.read_text())
     id_to_rec = {r["sample_id"]: r for r in manifest["records"]}
@@ -44,48 +44,65 @@ def run_scarcity_suite(
     x_te_t = torch.from_numpy(x_te.transpose(0, 3, 1, 2) if x_te.ndim == 4 else x_te[:, None]).to(dev)
 
     rows = []
-    rng = np.random.default_rng(seed)
-    for frac in fractions:
-        k = max(2, int(np.ceil(frac * len(x_tr_all))))
-        idx = rng.choice(len(x_tr_all), size=k, replace=False)
+    model_order = ["UNet", "Attention_UNet", "UNet++"]
+    if include_pretrained_unetpp:
+        model_order.append("UNet++_Pretrained")
+    model_order.extend(["SegFormer_B0", "DisEnergyNet"])
 
-        candidates: dict[str, torch.nn.Module] = {
-            "UNet": build_dl_segmentation_model("unet", in_channels=in_ch),
-            "Attention_UNet": build_dl_segmentation_model("attention_unet", in_channels=in_ch),
-            "SegFormer_B0": build_dl_segmentation_model("segformer", in_channels=in_ch),
-            "DisEnergyNet": DisEnergyNet(in_channels=in_ch, base_ch=32),
-        }
+    for seed in seeds:
+        set_seed(seed)
+        rng = np.random.default_rng(seed)
+        for frac in fractions:
+            k = max(2, int(np.ceil(frac * len(x_tr_all))))
+            idx = rng.choice(len(x_tr_all), size=k, replace=False)
 
-        for mname, model in candidates.items():
-            trained = train_segmentation_baseline(
-                model,
-                x_tr_all[idx],
-                y_tr_all[idx],
-                epochs=epochs,
-                batch_size=min(4, k),
-                device=str(dev),
-                seed=seed,
-            )
-            with torch.no_grad():
-                probs_list = []
-                for start in range(0, len(x_te_t), 8):
-                    batch = x_te_t[start : start + 8]
-                    probs_list.append(torch.sigmoid(trained(batch)).squeeze(1).cpu().numpy())
-                probs = np.concatenate(probs_list, axis=0)
-            for j, sid in enumerate(test_ids):
-                pred = probs[j] >= 0.5
-                m = compute_segmentation_metrics(pred, y_te[j])
-                rows.append({"sample_id": sid, "fraction": frac, "method": mname, **m})
+            candidates: dict[str, torch.nn.Module] = {
+                "UNet": build_dl_segmentation_model("unet", in_channels=in_ch),
+                "Attention_UNet": build_dl_segmentation_model("attention_unet", in_channels=in_ch),
+                "UNet++": build_dl_segmentation_model("unet++", in_channels=in_ch),
+                "SegFormer_B0": build_dl_segmentation_model("segformer", in_channels=in_ch),
+                "DisEnergyNet": DisEnergyNet(in_channels=in_ch, base_ch=32),
+            }
+            if include_pretrained_unetpp:
+                candidates["UNet++_Pretrained"] = build_dl_segmentation_model(
+                    "unet++_pretrained", in_channels=in_ch
+                )
+
+            for mname, model in candidates.items():
+                trained = train_segmentation_baseline(
+                    model,
+                    x_tr_all[idx],
+                    y_tr_all[idx],
+                    epochs=epochs,
+                    batch_size=min(4, k),
+                    device=str(dev),
+                    seed=seed,
+                    augment=True,
+                )
+                with torch.no_grad():
+                    probs_list = []
+                    for start in range(0, len(x_te_t), 8):
+                        batch = x_te_t[start : start + 8]
+                        probs_list.append(torch.sigmoid(trained(batch)).squeeze(1).cpu().numpy())
+                    probs = np.concatenate(probs_list, axis=0)
+                for j, sid in enumerate(test_ids):
+                    pred = probs[j] >= 0.5
+                    m = compute_segmentation_metrics(pred, y_te[j])
+                    rows.append({"seed": seed, "sample_id": sid, "fraction": frac, "method": mname, **m})
 
     df = pd.DataFrame(rows)
     out_dir.mkdir(parents=True, exist_ok=True)
     df.to_csv(out_dir / "regime2_scarcity.csv", index=False)
+    # Seed-level summary (mean +/- std across random seeds)
+    seed_means = df.groupby(["fraction", "method", "seed"], as_index=False)[["dsc", "iou", "boundary_f1"]].mean()
+    summary = seed_means.groupby(["fraction", "method"])[["dsc", "iou", "boundary_f1"]].agg(["mean", "std"])
+    summary.to_csv(out_dir / "regime2_scarcity_seed_summary.csv")
 
     series = {}
-    for mname in ["DisEnergyNet", "UNet", "Attention_UNet", "SegFormer_B0"]:
-        sub = df[df["method"] == mname].groupby("fraction")["dsc"]
+    for mname in ["DisEnergyNet", *[m for m in model_order if m != "DisEnergyNet"]]:
+        sub = seed_means[seed_means["method"] == mname].groupby("fraction")["dsc"]
         means = [float(sub.mean().loc[f]) for f in fractions]
-        stds = [float(sub.std().loc[f]) for f in fractions]
+        stds = [float(sub.std().fillna(0.0).loc[f]) for f in fractions]
         series[mname] = (means, stds)
 
     plot_curves(
@@ -93,7 +110,7 @@ def run_scarcity_suite(
         series,
         xlabel="Labeled Training Data (%)",
         ylabel="Test Dice Similarity Coefficient (DSC)",
-        title="Label-Scarcity Learning Curves",
+        title="Label-Scarcity Learning Curves (5-Seed Mean +/- Std)",
         out_path=out_dir / "fig_scarcity_curves.png",
     )
     return df
@@ -103,12 +120,26 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run Regime 2 label-scarcity and DisEnergyNet suite.")
     parser.add_argument("--split-json", type=Path, default=Path("data/splits/synthetic.json"))
     parser.add_argument("--out-dir", type=Path, default=Path("outputs/scarcity"))
-    parser.add_argument("--epochs", type=int, default=8)
+    parser.add_argument("--epochs", type=int, default=25)
+    parser.add_argument("--seeds", type=str, default="42,43,44,45,46")
+    parser.add_argument("--fractions", type=str, default="0.05,0.10,0.25,1.00")
+    parser.add_argument("--no-pretrained", action="store_true")
     parser.add_argument("--device", type=str, default="auto")
     args = parser.parse_args()
 
-    df = run_scarcity_suite(args.split_json, args.out_dir, epochs=args.epochs, device=args.device)
-    print(df.groupby(["fraction", "method"])["dsc"].mean().unstack("method").round(4))
+    seeds = tuple(int(s.strip()) for s in args.seeds.split(",") if s.strip())
+    fractions = tuple(float(f.strip()) for f in args.fractions.split(",") if f.strip())
+    df = run_scarcity_suite(
+        args.split_json,
+        args.out_dir,
+        fractions=fractions,
+        epochs=args.epochs,
+        device=args.device,
+        seeds=seeds,
+        include_pretrained_unetpp=not args.no_pretrained,
+    )
+    seed_means = df.groupby(["fraction", "method", "seed"], as_index=False)["dsc"].mean()
+    print(seed_means.groupby(["fraction", "method"])["dsc"].mean().unstack("method").round(4))
 
 
 if __name__ == "__main__":

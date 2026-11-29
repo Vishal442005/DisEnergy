@@ -60,3 +60,30 @@ class DINOv2FeatureExtractor:
             outputs = self.model(**inputs)
             cls_vec = outputs.last_hidden_state[:, 0, :].squeeze(0).cpu().numpy()
         return cls_vec.astype(np.float32)
+
+    def predict_zero_shot_mask(self, image_rgb_u8: np.ndarray) -> np.ndarray:
+        """Promptless patch-PCA + Otsu foreground mask from DINOv2 spatial patch tokens."""
+        from skimage.filters import threshold_otsu
+        from skimage.transform import resize
+
+        h, w = image_rgb_u8.shape[:2]
+        inputs = self.processor(images=image_rgb_u8, return_tensors="pt").to(self.device)
+        with self._torch.no_grad():
+            outputs = self.model(**inputs)
+            patches = outputs.last_hidden_state[:, 1:, :].squeeze(0).cpu().numpy()  # (P, D)
+
+        n_patches = patches.shape[0]
+        side = int(np.sqrt(n_patches))
+        if side * side != n_patches:
+            return np.zeros((h, w), dtype=bool)
+        centered = patches - patches.mean(axis=0, keepdims=True)
+        _, _, vt = np.linalg.svd(centered, full_matrices=False)
+        pc1 = (centered @ vt[0]).reshape(side, side)
+        # Ensure center foreground is positive polarity relative to image border
+        border = np.concatenate([pc1[0, :], pc1[-1, :], pc1[:, 0], pc1[:, -1]])
+        if float(border.mean()) > float(pc1.mean()):
+            pc1 = -pc1
+        sal = resize(pc1, (h, w), order=1, preserve_range=True)
+        sal = (sal - sal.min()) / max(float(sal.max() - sal.min()), 1e-6)
+        mask = sal >= threshold_otsu(sal)
+        return mask.astype(bool)

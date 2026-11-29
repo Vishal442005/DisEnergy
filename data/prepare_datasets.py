@@ -33,6 +33,7 @@ class SampleRecord:
 SUPPORTED_DATASETS = (
     "synthetic",
     "brats",
+    "brats3d",
     "isic2018",
     "busi",
     "drive",
@@ -467,6 +468,103 @@ def prepare_brats_2d(
     return records
 
 
+def prepare_brats_3d(
+    raw_dir: Path,
+    out_dir: Path,
+    volume_size: int = 64,
+    max_samples: int | None = 40,
+) -> list[SampleRecord]:
+    """Prepare 3D multi-modal (FLAIR, T1ce, T2, T1) BraTS/MSD-BrainTumour volumetric ROIs."""
+    import nibabel as nib
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    records: list[SampleRecord] = []
+
+    def _crop_and_save_3d(sid: str, subj: str, vol4: np.ndarray, seg: np.ndarray) -> SampleRecord:
+        # Crop to tight brain foreground bounding box so tumor & cortex occupy full ROI resolution
+        fg = vol4.sum(axis=-1) > 0
+        if np.any(fg):
+            coords = np.argwhere(fg)
+            lo = np.maximum(coords.min(axis=0) - 4, 0)
+            hi = np.minimum(coords.max(axis=0) + 5, vol4.shape[:3])
+            vol4 = vol4[lo[0] : hi[0], lo[1] : hi[1], lo[2] : hi[2], :]
+            seg = seg[lo[0] : hi[0], lo[1] : hi[1], lo[2] : hi[2]]
+
+        vol_r = resize(vol4, (volume_size, volume_size, volume_size, 4), order=1, preserve_range=True).astype(np.float32)
+        seg_r = (resize((seg > 0).astype(np.float32), (volume_size, volume_size, volume_size), order=0, preserve_range=True) > 0.5).astype(
+            np.uint8
+        )
+        # Reorder to (D, H, W, C) so Z-depth is axis 0 consistently across PyTorch 3D volumes
+        vol_r = np.transpose(vol_r, (2, 0, 1, 3)).astype(np.float32)
+        seg_r = np.transpose(seg_r, (2, 0, 1)).astype(np.uint8)
+
+        img_p = out_dir / f"{sid}_img.npy"
+        msk_p = out_dir / f"{sid}_msk.npy"
+        np.save(img_p, vol_r)
+        np.save(msk_p, seg_r)
+        return SampleRecord(
+            sample_id=sid,
+            subject_id=subj,
+            dataset="brats3d",
+            image_path=str(img_p),
+            mask_path=str(msk_p),
+            label=int(np.any(seg_r > 0)),
+            domain="biomedical_mri_3d",
+        )
+
+    # 1. Medical Segmentation Decathlon Task01_BrainTumour layout (imagesTr/ + labelsTr/)
+    msd_imgs = sorted((raw_dir / "imagesTr").glob("BRATS_*.nii*")) if (raw_dir / "imagesTr").exists() else []
+    if not msd_imgs:
+        msd_imgs = sorted(p for p in raw_dir.rglob("BRATS_*.nii*") if "imagesTr" in p.parts)
+    for img_f in msd_imgs:
+        if img_f.name.startswith("._"):
+            continue
+        lbl_f = img_f.parent.parent / "labelsTr" / img_f.name
+        if not lbl_f.exists():
+            continue
+        vol4 = np.asarray(nib.load(img_f).get_fdata(), dtype=np.float32)
+        seg = np.asarray(nib.load(lbl_f).get_fdata(), dtype=np.float32)
+        if vol4.ndim != 4 or vol4.shape[-1] != 4:
+            continue
+        for c in range(4):
+            nz = vol4[..., c][vol4[..., c] > 0]
+            if len(nz) > 0:
+                hi = float(np.percentile(nz, 99.5))
+                vol4[..., c] = np.clip(vol4[..., c] / max(hi, 1e-6), 0.0, 1.0)
+        sid = img_f.name.replace(".nii.gz", "").replace(".nii", "")
+        records.append(_crop_and_save_3d(sid, sid, vol4, seg))
+        if max_samples is not None and len(records) >= max_samples:
+            return records
+
+    # 2. Standard BraTS subject folders (*flair*, *t1ce*, *t2*, *t1*, *seg*)
+    for sdir in sorted(p for p in raw_dir.iterdir() if p.is_dir()):
+        seg_files = list(sdir.glob("*seg*.nii*"))
+        if not seg_files:
+            continue
+        seg = np.asarray(nib.load(seg_files[0]).get_fdata(), dtype=np.float32)
+        mods = []
+        for tag in ("flair", "t1ce", "t2", "t1"):
+            cand = list(sdir.glob(f"*{tag}*.nii*"))
+            if not cand:
+                break
+            vol = np.asarray(nib.load(cand[0]).get_fdata(), dtype=np.float32)
+            nz = vol[vol > 0]
+            if len(nz) > 0:
+                hi = float(np.percentile(nz, 99.5))
+                vol = np.clip(vol / max(hi, 1e-6), 0.0, 1.0)
+            mods.append(vol)
+        if len(mods) != 4:
+            continue
+        vol4 = np.stack(mods, axis=-1)
+        records.append(_crop_and_save_3d(sdir.name, sdir.name, vol4, seg))
+        if max_samples is not None and len(records) >= max_samples:
+            return records
+
+    if not records:
+        raise FileNotFoundError(f"No valid 3D BraTS/MSD volumes found under {raw_dir}")
+    return records
+
+
 def prepare_drive(raw_dir: Path, out_dir: Path, image_size: int = 256, max_samples: int | None = None) -> list[SampleRecord]:
     """Preprocess DRIVE retinal vessel images + manual1 ground truth masks."""
     img_files = sorted(list(raw_dir.rglob("*_training.tif")) + list(raw_dir.rglob("*_test.tif")))
@@ -715,6 +813,10 @@ def main() -> None:
         records = prepare_mvtec(ds_raw, ds_out, image_size=args.image_size, max_samples=args.max_samples)
     elif args.dataset == "brats":
         records = prepare_brats_2d(ds_raw, ds_out, image_size=args.image_size, max_samples=args.max_samples)
+    elif args.dataset == "brats3d":
+        records = prepare_brats_3d(
+            ds_raw, ds_out, volume_size=min(args.image_size, 96), max_samples=args.max_samples or 40
+        )
     elif args.dataset == "drive":
         records = prepare_drive(ds_raw, ds_out, image_size=args.image_size, max_samples=args.max_samples)
     elif args.dataset == "eurosat":

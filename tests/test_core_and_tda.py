@@ -154,3 +154,37 @@ def test_noise_injectors_classifiers_hybrid_and_baselines() -> None:
     ):
         pred = fn(img)
         assert pred.shape == (64, 64) and pred.dtype == bool
+
+
+def test_regularized_scarcity_training_and_3d_hybrid() -> None:
+    """Verify augmented regularized UNet training avoids collapse on 2-sample scarcity and DisEnergyNet3D works."""
+    from baselines.deep import (
+        PretrainedUNetPlusPlus,
+        build_dl_segmentation_model,
+        train_segmentation_baseline,
+    )
+    from experiments.run_brats_3d import DisEnergyNet3D
+
+    set_seed(42)
+    x_tiny = np.full((2, 32, 32, 3), 0.15, dtype=np.float32)
+    x_tiny[:, 8:24, 8:24, :] = 0.85
+    y_tiny = np.zeros((2, 32, 32), dtype=np.float32)
+    y_tiny[:, 8:24, 8:24] = 1.0
+
+    m = build_dl_segmentation_model("unet", in_channels=3)
+    trained = train_segmentation_baseline(
+        m, x_tiny, y_tiny, epochs=6, batch_size=2, device="cpu", seed=42, augment=True, min_epoch_samples=8
+    )
+    with torch.no_grad():
+        pred = (torch.sigmoid(trained(torch.from_numpy(x_tiny.transpose(0, 3, 1, 2)))) >= 0.5).squeeze(1).numpy()
+    assert _dice(pred[0], y_tiny[0] > 0.5) > 0.65
+
+    upp = build_dl_segmentation_model("unet++", in_channels=3)
+    assert upp(torch.zeros((1, 3, 32, 32))).shape == (1, 1, 32, 32)
+
+    pnet = PretrainedUNetPlusPlus(in_channels=3, num_classes=1, pretrained=False)
+    assert pnet(torch.zeros((1, 3, 32, 32))).shape == (1, 1, 32, 32)
+
+    net3d = DisEnergyNet3D(in_channels=4, num_classes=1, base_ch=4)
+    out3d = net3d(torch.rand((1, 4, 16, 16, 16), dtype=torch.float32))
+    assert out3d.shape == (1, 1, 16, 16, 16)

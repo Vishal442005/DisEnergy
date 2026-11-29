@@ -178,6 +178,31 @@ def normalize_manifold(
     return normed.reshape_as(field)
 
 
+class _SymMatSqrtFn(torch.autograd.Function):
+    """Differentiable symmetric PSD matrix square root via Tikhonov damping and Daleckii-Krein backward."""
+
+    @staticmethod
+    def forward(ctx, sym_mat: torch.Tensor, eps: float) -> torch.Tensor:
+        eye = torch.eye(sym_mat.shape[-1], device=sym_mat.device, dtype=sym_mat.dtype)
+        reg = 0.5 * (sym_mat + sym_mat.transpose(-1, -2)) + eps * eye
+        eigvals, eigvecs = torch.linalg.eigh(reg)
+        sqrt_vals = torch.sqrt(eigvals.clamp_min(eps))
+        out = (eigvecs * sqrt_vals.unsqueeze(-2)) @ eigvecs.transpose(-1, -2)
+        ctx.save_for_backward(sqrt_vals, eigvecs)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        sqrt_vals, eigvecs = ctx.saved_tensors
+        # Symmetrize incoming gradient and project into eigenbasis; denominator >= 2*sqrt(eps) > 0
+        g_sym = 0.5 * (grad_out + grad_out.transpose(-1, -2))
+        g_tilde = eigvecs.transpose(-1, -2) @ g_sym @ eigvecs
+        denom = sqrt_vals.unsqueeze(-1) + sqrt_vals.unsqueeze(-2)
+        d_tilde = g_tilde / denom.clamp_min(1e-12)
+        grad_in = eigvecs @ d_tilde @ eigvecs.transpose(-1, -2)
+        return grad_in, None
+
+
 class DisEnergyOperator(nn.Module):
     """Vectorized multi-scale Dirichlet-Wasserstein 3D energy manifold operator."""
 
@@ -228,21 +253,15 @@ class DisEnergyOperator(nn.Module):
 
     @staticmethod
     def _symmetric_sqrt(mat: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-        """Compute matrix square root of symmetric PSD matrices (..., C, C)."""
-        eye = torch.eye(mat.shape[-1], device=mat.device, dtype=mat.dtype)
-        sym = 0.5 * (mat + mat.transpose(-1, -2)) + eps * eye
-        eigvals, eigvecs = torch.linalg.eigh(sym)
-        sqrt_vals = torch.sqrt(eigvals.clamp_min(0.0))
-        return (eigvecs * sqrt_vals.unsqueeze(-2)) @ eigvecs.transpose(-1, -2)
+        """Compute Tikhonov-regularized matrix square root of symmetric PSD matrices (..., C, C)."""
+        return _SymMatSqrtFn.apply(mat, eps)
 
     @staticmethod
     def _bures_term(sqrt_cov_k: torch.Tensor, cov_j: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
         """Compute Tr(Cov_k + Cov_j - 2*(Cov_k^{1/2} Cov_j Cov_k^{1/2})^{1/2})."""
         prod = sqrt_cov_k @ cov_j @ sqrt_cov_k
-        prod = 0.5 * (prod + prod.transpose(-1, -2))
-        eye = torch.eye(prod.shape[-1], device=prod.device, dtype=prod.dtype)
-        eigvals = torch.linalg.eigvalsh(prod + eps * eye).clamp_min(0.0)
-        tr_cross = torch.sqrt(eigvals).sum(dim=-1)
+        sqrt_prod = _SymMatSqrtFn.apply(prod, eps)
+        tr_cross = torch.diagonal(sqrt_prod, dim1=-2, dim2=-1).sum(dim=-1)
         tr_k = torch.diagonal(sqrt_cov_k @ sqrt_cov_k, dim1=-2, dim2=-1).sum(dim=-1)
         tr_j = torch.diagonal(cov_j, dim1=-2, dim2=-1).sum(dim=-1)
         return (tr_k + tr_j - 2.0 * tr_cross).clamp_min(0.0)
