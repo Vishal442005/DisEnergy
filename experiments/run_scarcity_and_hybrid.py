@@ -22,6 +22,7 @@ def run_scarcity_suite(
     out_dir: Path,
     fractions: tuple[float, ...] = (0.05, 0.10, 0.25, 1.00),
     epochs: int = 25,
+    batch_size: int = 16,
     device: str = "auto",
     seeds: tuple[int, ...] = (42, 43, 44, 45, 46),
     include_pretrained_unetpp: bool = True,
@@ -69,12 +70,14 @@ def run_scarcity_suite(
                 )
 
             for mname, model in candidates.items():
+                eff_bs = min(batch_size if dev.type == "cuda" else min(4, batch_size), k)
                 trained = train_segmentation_baseline(
                     model,
                     x_tr_all[idx],
                     y_tr_all[idx],
                     epochs=epochs,
-                    batch_size=min(4, k),
+                    batch_size=eff_bs,
+                    grad_accum=1 if eff_bs >= 8 else 2,
                     device=str(dev),
                     seed=seed,
                     augment=True,
@@ -121,6 +124,7 @@ def main() -> None:
     parser.add_argument("--split-json", type=Path, default=Path("data/splits/synthetic.json"))
     parser.add_argument("--out-dir", type=Path, default=Path("outputs/scarcity"))
     parser.add_argument("--epochs", type=int, default=25)
+    parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--seeds", type=str, default="42,43,44,45,46")
     parser.add_argument("--fractions", type=str, default="0.05,0.10,0.25,1.00")
     parser.add_argument("--no-pretrained", action="store_true")
@@ -134,12 +138,16 @@ def main() -> None:
         args.out_dir,
         fractions=fractions,
         epochs=args.epochs,
+        batch_size=args.batch_size,
         device=args.device,
         seeds=seeds,
         include_pretrained_unetpp=not args.no_pretrained,
     )
     seed_means = df.groupby(["fraction", "method", "seed"], as_index=False)["dsc"].mean()
+    print("=== 5-Seed Mean DSC ===")
     print(seed_means.groupby(["fraction", "method"])["dsc"].mean().unstack("method").round(4))
+    print("=== 5-Seed Std DSC ===")
+    print(seed_means.groupby(["fraction", "method"])["dsc"].std().unstack("method").round(4))
 
 
 if __name__ == "__main__":
