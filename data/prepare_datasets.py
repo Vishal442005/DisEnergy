@@ -228,13 +228,19 @@ def prepare_busi(raw_dir: Path, out_dir: Path, image_size: int = 256, max_sample
                     return records
         return records
 
-    # Layout B: standard Mendeley/Kaggle folders benign/, malignant/, normal/
+    # Layout B: standard Mendeley/Kaggle folders benign/, malignant/, normal/ (directly or nested e.g. Dataset_BUSI_with_GT/)
     class_dirs = {"normal": 0, "benign": 1, "malignant": 2}
-    found_standard = any((raw_dir / k).exists() for k in class_dirs)
+    busi_root = raw_dir
+    if not any((raw_dir / k).exists() for k in class_dirs):
+        for cand_sub in raw_dir.rglob("benign"):
+            if cand_sub.is_dir():
+                busi_root = cand_sub.parent
+                break
+    found_standard = any((busi_root / k).exists() for k in class_dirs)
 
     if found_standard:
         for cname, label in class_dirs.items():
-            cdir = raw_dir / cname
+            cdir = busi_root / cname
             if not cdir.exists():
                 continue
             imgs = sorted(p for p in cdir.glob("*.png") if "_mask" not in p.stem)
