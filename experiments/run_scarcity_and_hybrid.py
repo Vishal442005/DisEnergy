@@ -26,6 +26,7 @@ def run_scarcity_suite(
     device: str = "auto",
     seeds: tuple[int, ...] = (42, 43, 44, 45, 46),
     include_pretrained_unetpp: bool = True,
+    max_train_samples: int | None = None,
 ) -> pd.DataFrame:
     """Compare regularized/augmented DL baselines and DisEnergyNet across label fractions and seeds."""
     dev = resolve_device(device)
@@ -34,6 +35,8 @@ def run_scarcity_suite(
     fold0 = manifest["folds"][0]
 
     train_ids = fold0["train_ids"] + fold0["val_ids"]
+    if max_train_samples is not None and len(train_ids) > max_train_samples:
+        train_ids = train_ids[:max_train_samples]
     test_ids = fold0["test_ids"]
 
     x_tr_all = np.stack([np.load(id_to_rec[i]["image_path"]) for i in train_ids], axis=0)
@@ -92,6 +95,7 @@ def run_scarcity_suite(
                     pred = probs[j] >= 0.5
                     m = compute_segmentation_metrics(pred, y_te[j])
                     rows.append({"seed": seed, "sample_id": sid, "fraction": frac, "method": mname, **m})
+                print(f"[seed={seed} frac={frac:.2f}] {mname} done", flush=True)
 
     df = pd.DataFrame(rows)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -128,6 +132,7 @@ def main() -> None:
     parser.add_argument("--seeds", type=str, default="42,43,44,45,46")
     parser.add_argument("--fractions", type=str, default="0.05,0.10,0.25,1.00")
     parser.add_argument("--no-pretrained", action="store_true")
+    parser.add_argument("--max-train-samples", type=int, default=None)
     parser.add_argument("--device", type=str, default="auto")
     args = parser.parse_args()
 
@@ -142,6 +147,7 @@ def main() -> None:
         device=args.device,
         seeds=seeds,
         include_pretrained_unetpp=not args.no_pretrained,
+        max_train_samples=args.max_train_samples,
     )
     seed_means = df.groupby(["fraction", "method", "seed"], as_index=False)["dsc"].mean()
     print("=== 5-Seed Mean DSC ===")
