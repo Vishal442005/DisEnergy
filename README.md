@@ -30,7 +30,8 @@
 
 ### 1. Stress Dominance, Statistical Power, & Zero-Shot Foundation Comparison
 - **ECSSD Powered Wilcoxon Audit (`n=150`):** `DisEnergy` significantly outperforms `Chan_Vese` (`p_holm = 0.0229`), `Wavelet_Energy` (`p_holm = 0.0229`), `GLCM_Entropy` (`p_holm = 7.66e-8`), and `Spectral_Residual` (`p_holm = 3.80e-16`).
-- **10 dB Noise & Affine-Shift Dominance (ECSSD):** Retains **`0.5455` (Gaussian), `0.5519` (Rician), `0.5862` (Speckle)** DSC at `10 dB` (vs. `0.3303–0.4025` classical baselines and **`0.0972` for promptless SAM ViT-B** on `n=20` Tesla T4 GPU, down from `0.1683` clean); #1 across clean (`0.4874`), dim-shift (`0.4289`), and bright-scale (`0.5617`) photometric perturbations.
+- **10 dB Noise & Affine-Shift Dominance (ECSSD):** Retains **`0.5455` (Gaussian), `0.5519` (Rician), `0.5862` (Speckle)** DSC at `10 dB` (vs. `0.3303–0.4025` classical baselines); #1 across clean (`0.4874`), dim-shift (`0.4289`), and bright-scale (`0.5617`) photometric perturbations.
+- **Zero-Shot Foundation Comparison (`ECSSD`, `n=20`, Tesla T4 GPU):** Across clean, `15 dB`, and `10 dB` speckle noise, zero-parameter `DisEnergy` leads in **Boundary F1 (`0.3470` / `0.2982` / `0.2442`)** and **Specificity (`0.9446` / `0.9463` / `0.9354`)** — **`2.4×–4.0×` higher Boundary F1 at `10 dB`** than promptless `SAM ViT-B` (`0.1008` BF1, `0.0972` DSC) and `DINOv2-small` (`0.0605` BF1, `0.6908` coarse region DSC, `0.7409` Spec).
 - **Cross-Domain Boundary & Specificity (`8` Real Datasets):** Top cross-domain Friedman rank (`1.60`) across ECSSD, DRIVE (`0.2329` Boundary F1, `55.19 px` HD95), ISIC 2018 (`0.5183` DSC, `0.9597` Specificity), MVTec AD (`0.1617` DSC, `0.8694` Specificity), and WHU Building (`0.8695` Specificity); top TDA classification MCC on EuroSAT (`0.4475`, `0.8729` AUROC) and `0.4943` Macro-F1 on PH2 (`n=200`).
 
 ### 2. Tesla T4 GPU Compute Profiling & 5-Seed Regime 2 Scarcity (`256 × 256`)
@@ -42,7 +43,9 @@
   - **ECSSD (`5%` / `10%` / `25%` / `100%` labels):** `DisEnergyNet` achieves **`0.3717 ± 0.0975` / `0.4031 ± 0.1227` / `0.4967 ± 0.0142` / `0.5737 ± 0.0091`** DSC vs. from-scratch `Attention_UNet` (`0.0975 / 0.0998 / 0.4298 / 0.5538`) and `UNet++` (`0.1093 / 0.0611 / 0.4030 / 0.5637`) — up to **`3.8×–6.6×` higher DSC** at `5%–10%` labels (`UNet++_Pretrained` ResNet-18 reaches `0.5801 → 0.7930`).
   - **DRIVE (`5%` / `10%` / `25%` / `100%` labels):** At `5%` labels, `DisEnergyNet` achieves **`0.6275 ± 0.0443`** DSC vs. `Attention_UNet` (`0.6022 ± 0.0529`) and `UNet++` (`0.6043 ± 0.0622`), competitive with `UNet++_Pretrained` (`0.6467 ± 0.0249`).
   - **BUSI (`5%` / `10%` / `25%` / `100%` labels):** Regularized augmentation eliminates baseline collapse (`Attention_UNet = 0.1997 ± 0.0689`, `UNet++ = 0.2076 ± 0.1033`, `DisEnergyNet = 0.1903 ± 0.0801`, `UNet++_Pretrained = 0.3759 ± 0.1096` at `5%` labels; rising to `0.4531 / 0.4535 / 0.4171 / 0.5324` at `100%`).
-- **3D Volumetric BraTS (`brats3d`):** Prepared `35` multi-modal 3D MRI volumes (`data/splits/brats3d.json`, `sha256=e086faaf3a6c9cdc`) and verified `experiments/run_brats_3d.py` (`3D morphological_chan_vese`, Rician `10 dB` & affine stress, `H_0/H_1/H_2` TDA, `DisEnergyNet3D`); full T4 execution is packaged in Cell 5 of `notebooks/colab_gpu_benchmarks.ipynb`.
+- **3D Volumetric BraTS (`brats3d`, `64×64×64×4`, FLAIR/T1ce/T2/T1 on T4 GPU):**
+  - **Zero-Shot 3D & Stress (`n=15` volumes):** `DisEnergy_3D` maintains exact affine shift invariance (`0.1496` clean = `0.1496` affine_shift, `0.1522` at `rician_10dB` vs. `3D_Gradient` `0.0523–0.0681`, `3D_Chan_Vese` `0.1601–0.1644`, `3D_Otsu` `0.1661–0.2024`) while extracting genuine 3D cubical persistence (`H_0=251.1`, `H_1=547.1`, `H_2=80.9` features/volume).
+  - **3D Hybrid Scarcity (`3-seed` mean DSC):** `DisEnergyNet_3D` improves `UNet_3D` at `25%` (`0.7781` vs. `0.7729`) and `50%` (`0.7606` vs. `0.7601`) labels, reaching `0.8236` DSC at `100%` (`UNet_3D`: `0.8313`).
 
 ---
 
