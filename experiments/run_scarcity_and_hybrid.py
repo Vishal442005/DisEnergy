@@ -150,10 +150,11 @@ def main() -> None:
         max_train_samples=args.max_train_samples,
     )
     seed_means = df.groupby(["fraction", "method", "seed"], as_index=False)["dsc"].mean()
-    print("=== 5-Seed Mean DSC ===")
-    print(seed_means.groupby(["fraction", "method"])["dsc"].mean().unstack("method").round(4))
-    print("=== 5-Seed Std DSC ===")
-    print(seed_means.groupby(["fraction", "method"])["dsc"].std().unstack("method").round(4))
+    with pd.option_context("display.max_columns", None, "display.width", 200):
+        print("=== 5-Seed Mean DSC ===")
+        print(seed_means.groupby(["fraction", "method"])["dsc"].mean().unstack("method").round(4))
+        print("=== 5-Seed Std DSC ===")
+        print(seed_means.groupby(["fraction", "method"])["dsc"].std().unstack("method").round(4))
 
 
 if __name__ == "__main__":

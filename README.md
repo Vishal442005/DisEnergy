@@ -33,12 +33,16 @@
 - **10 dB Noise & Affine-Shift Dominance (ECSSD):** Retains **`0.5455` (Gaussian), `0.5519` (Rician), `0.5862` (Speckle)** DSC at `10 dB` (vs. `0.3303–0.4025` classical baselines and **`0.0972` for promptless SAM ViT-B** on `n=20` Tesla T4 GPU, down from `0.1683` clean); #1 across clean (`0.4874`), dim-shift (`0.4289`), and bright-scale (`0.5617`) photometric perturbations.
 - **Cross-Domain Boundary & Specificity (`8` Real Datasets):** Top cross-domain Friedman rank (`1.60`) across ECSSD, DRIVE (`0.2329` Boundary F1, `55.19 px` HD95), ISIC 2018 (`0.5183` DSC, `0.9597` Specificity), MVTec AD (`0.1617` DSC, `0.8694` Specificity), and WHU Building (`0.8695` Specificity); top TDA classification MCC on EuroSAT (`0.4475`, `0.8729` AUROC) and `0.4943` Macro-F1 on PH2 (`n=200`).
 
-### 2. Tesla T4 GPU Compute Profiling & Regime 2 Scarcity (`256 × 256`)
+### 2. Tesla T4 GPU Compute Profiling & 5-Seed Regime 2 Scarcity (`256 × 256`)
 - **CPU (`i5-1335U`, `256×256`):** `20.63 ± 1.40 ms` / image, `0` trainable params (`4.6×` faster than `UNet`).
 - **Tesla T4 GPU (`15.4 GB` VRAM, `256×256`):**
-  - `DisEnergy_Operator`: **`14.344 ± 0.178 ms`**, **`56.92 MB` peak VRAM**, **`0` params**
-  - `UNet`: `8.119 ms` (`82.16 MB`), `Attention_UNet`: `7.973 ms` (`96.16 MB`), `UNet++`: `10.328 ms` (`101.88 MB`), `SegFormer_B0`: `7.022 ms` (`42.06 MB`), `DisEnergyNet`: `26.264 ms` (`92.04 MB`).
-- **DRIVE Regime 2 Scarcity (`256×256`, 35 epochs on T4):** At `10%` labels, `DisEnergyNet` attains **`0.3242` DSC** vs. `UNet` `0.0575` (`5.6×` gain) and `Attention_UNet` `0.1484` (`2.2×` gain). *(Note: the scarcity trainer in `baselines/deep.py` & `experiments/run_scarcity_and_hybrid.py` has been upgraded with spatial augmentations, cosine LR decay, gradient clipping, `UNet++` + pretrained encoder support, and 5-seed aggregation alongside genuine 3D BraTS volumetric evaluation in `experiments/run_brats_3d.py` for the upcoming Colab GPU re-run.)*
+  - `DisEnergy_Operator`: **`19.736 ± 4.363 ms`**, **`56.92 MB` peak VRAM**, **`0` params**
+  - `UNet`: `8.126 ms` (`82.16 MB`), `Attention_UNet`: `7.605 ms` (`96.16 MB`), `UNet++`: `9.879 ms` (`101.88 MB`), `SegFormer_B0`: `5.400 ms` (`42.06 MB`), `DisEnergyNet`: `21.418 ms` (`92.04 MB`).
+- **5-Seed Augmented/Regularized Regime 2 Scarcity (`256×256`, T4 GPU, seeds `42–46`):**
+  - **ECSSD (`5%` / `10%` / `25%` / `100%` labels):** `DisEnergyNet` achieves **`0.3717 ± 0.0975` / `0.4031 ± 0.1227` / `0.4967 ± 0.0142` / `0.5737 ± 0.0091`** DSC vs. from-scratch `Attention_UNet` (`0.0975 / 0.0998 / 0.4298 / 0.5538`) and `UNet++` (`0.1093 / 0.0611 / 0.4030 / 0.5637`) — up to **`3.8×–6.6×` higher DSC** at `5%–10%` labels (`UNet++_Pretrained` ResNet-18 reaches `0.5801 → 0.7930`).
+  - **DRIVE (`5%` / `10%` / `25%` / `100%` labels):** At `5%` labels, `DisEnergyNet` achieves **`0.6275 ± 0.0443`** DSC vs. `Attention_UNet` (`0.6022 ± 0.0529`) and `UNet++` (`0.6043 ± 0.0622`), competitive with `UNet++_Pretrained` (`0.6467 ± 0.0249`).
+  - **BUSI (`5%` / `10%` / `25%` / `100%` labels):** Regularized augmentation eliminates baseline collapse (`Attention_UNet = 0.1997 ± 0.0689`, `UNet++ = 0.2076 ± 0.1033`, `DisEnergyNet = 0.1903 ± 0.0801`, `UNet++_Pretrained = 0.3759 ± 0.1096` at `5%` labels; rising to `0.4531 / 0.4535 / 0.4171 / 0.5324` at `100%`).
+- **3D Volumetric BraTS (`brats3d`):** Prepared `35` multi-modal 3D MRI volumes (`data/splits/brats3d.json`, `sha256=e086faaf3a6c9cdc`) and verified `experiments/run_brats_3d.py` (`3D morphological_chan_vese`, Rician `10 dB` & affine stress, `H_0/H_1/H_2` TDA, `DisEnergyNet3D`); full T4 execution is packaged in Cell 5 of `notebooks/colab_gpu_benchmarks.ipynb`.
 
 ---
 

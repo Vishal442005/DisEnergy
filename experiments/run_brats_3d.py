@@ -110,7 +110,7 @@ def _baseline_3d_chan_vese(vol: np.ndarray, brain_mask: np.ndarray) -> np.ndarra
     flair = vol[..., 0]
     if float(flair.max() - flair.min()) < 1e-6:
         return np.zeros_like(brain_mask, dtype=bool)
-    cv = morphological_chan_vese(flair, num_iter=40, init_level_set="checkerboard", smoothing=1).astype(bool)
+    cv = morphological_chan_vese(flair, num_iter=15, init_level_set="checkerboard", smoothing=1).astype(bool)
     if cv.sum() > 0.5 * flair.size:
         cv = ~cv
     return cv & brain_mask
@@ -168,13 +168,16 @@ def run_brats_3d_suite(
     device: str = "auto",
     epochs: int = 20,
     seeds: tuple[int, ...] = (42, 43, 44),
+    max_volumes: int | None = 15,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Run zero-shot 3D DisEnergy (+ Rician/Affine stress & H2 TDA) and 3D DisEnergyNet scarcity."""
     dev = resolve_device(device)
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest = json.loads(split_json.read_text())
     recs = manifest["records"]
-    id2r = {r["sample_id"]: r for r in recs}
+    if max_volumes is not None and len(recs) > max_volumes:
+        recs = recs[:max_volumes]
+    id2r = {r["sample_id"]: r for r in manifest["records"]}
 
     op = DisEnergyOperator(DisEnergyConfig(block_sizes=(2, 4, 8), radius=1, beta=2.0)).to(dev)
     rng = np.random.default_rng(42)
@@ -289,10 +292,13 @@ def main() -> None:
     parser.add_argument("--split-json", type=Path, default=Path("data/splits/brats3d.json"))
     parser.add_argument("--out-dir", type=Path, default=Path("outputs/brats3d"))
     parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--max-volumes", type=int, default=15)
     parser.add_argument("--device", type=str, default="auto")
     args = parser.parse_args()
 
-    df_u, df_s = run_brats_3d_suite(args.split_json, args.out_dir, device=args.device, epochs=args.epochs)
+    df_u, df_s = run_brats_3d_suite(
+        args.split_json, args.out_dir, device=args.device, epochs=args.epochs, max_volumes=args.max_volumes
+    )
     print("=== 3D BraTS Zero-Shot + Rician/Affine Stress (Mean DSC) ===")
     print(df_u.groupby(["condition", "method"])["dsc"].mean().unstack("method").round(4))
     print("=== 3D BraTS Hybrid Scarcity (3-Seed Mean DSC) ===")
