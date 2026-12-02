@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 from scipy import ndimage as ndi
 from skimage.filters import threshold_otsu
-from skimage.segmentation import chan_vese
+from skimage.segmentation import morphological_chan_vese
 from torch import nn
 
 from analysis.export_latex import format_benchmark_table
@@ -110,7 +110,7 @@ def _baseline_3d_chan_vese(vol: np.ndarray, brain_mask: np.ndarray) -> np.ndarra
     flair = vol[..., 0]
     if float(flair.max() - flair.min()) < 1e-6:
         return np.zeros_like(brain_mask, dtype=bool)
-    cv = chan_vese(flair, mu=0.25, lambda1=1.0, lambda2=1.0, tol=1e-3, max_num_iter=60)
+    cv = morphological_chan_vese(flair, num_iter=40, init_level_set="checkerboard", smoothing=1).astype(bool)
     if cv.sum() > 0.5 * flair.size:
         cv = ~cv
     return cv & brain_mask
